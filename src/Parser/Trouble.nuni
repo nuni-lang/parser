@@ -1,0 +1,122 @@
+module Parser.Trouble exposing (Hope(..), Trouble(..), also, both, either, hopes, named, toString)
+
+{-| What to say about a text that is wrong.
+-}
+
+
+{-| What could have been at a place.
+-}
+type Hope
+    = Quoted String
+    | Named String
+    deriving (Eq)
+
+
+{-| Why it is wrong at a place: something was expected, or a reason was given.
+-}
+type Trouble
+    = Expected (List Hope)
+    | Failed (List String)
+
+
+{-| Mostly one is empty.
+-}
+both : List a -> List a -> List a
+both one other =
+    if List.isEmpty one then
+        other
+
+    else if List.isEmpty other then
+        one
+
+    else
+        one ++ other
+
+
+hopes : Trouble -> List Hope
+hopes trouble =
+    case trouble of
+        Expected names ->
+            names
+
+        Failed _ ->
+            []
+
+
+{-| Adds what else could have been there. A reason says more than that.
+-}
+also : List Hope -> Trouble -> Trouble
+also before trouble =
+    either (Expected before) trouble
+
+
+{-| Of two parsers that failed at the same place.
+-}
+either : Trouble -> Trouble -> Trouble
+either one other =
+    case ( one, other ) of
+        ( Expected a, Expected b ) ->
+            Expected (both a b)
+
+        ( Failed a, Failed b ) ->
+            Failed (both a b)
+
+        ( Failed _, _ ) ->
+            one
+
+        _ ->
+            other
+
+
+named : String -> Trouble -> Trouble
+named name trouble =
+    case trouble of
+        Expected _ ->
+            Expected [ Named name ]
+
+        Failed _ ->
+            trouble
+
+
+toString : Bool -> Trouble -> String
+toString isAtEnd trouble =
+    case trouble of
+        Failed reasons ->
+            listed (unique reasons)
+
+        Expected [] ->
+            if isAtEnd then
+                "the text ends too soon"
+
+            else
+                "this does not belong here"
+
+        Expected names ->
+            "expected " ++ listed (unique names |> List.map nameOf)
+
+
+nameOf : Hope -> String
+nameOf hope =
+    case hope of
+        Quoted text ->
+            "`" ++ text ++ "`"
+
+        Named name ->
+            name
+
+
+{-| `a, b or c`
+-}
+listed : List String -> String
+listed names =
+    case List.reverse names of
+        last :: next :: rest ->
+            String.join ", " (List.reverse (next :: rest)) ++ " or " ++ last
+
+        _ ->
+            String.concat names
+
+
+unique : Eq a => List a -> List a
+unique all =
+    List.foldl (\one found -> if List.member one found then found else List.push one found) [] all

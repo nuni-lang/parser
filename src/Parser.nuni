@@ -1,0 +1,812 @@
+module Parser exposing
+    ( Parser, run
+    , Error, errorParts, errorToString
+    , succeed, fail, failAt, map, andThen, lazy
+    , symbol, keyword, char, while, while1, sourceOf, spaces, end
+    , int, float
+    , oneOf, try, optional, many, separated, loop, Step(..)
+    , expecting, Offset, offset, column, position
+    )
+
+{-| Read a small language or format of your own. A parser reads some text and gives a value, and larger ones are made of smaller ones with `do`:
+
+    type alias Rule =
+        { name : String, needs : List String }
+
+    -- build: compile test
+    rule : Parser Rule
+    rule =
+        do
+            name <- word
+            Parser.symbol ":"
+            Parser.spaces
+            needs <- Parser.many word
+            Parser.succeed { name, needs }
+
+    word : Parser String
+    word =
+        (do
+            letters <- Parser.while1 Char.isAlpha
+            Parser.spaces
+            Parser.succeed letters
+        )
+            |> Parser.expecting "a name"
+
+    Parser.run rule "build compile"
+    -- line 1, column 7: expected `:`
+
+A parser may name itself in the steps of a `do` after the first, as one for brackets in brackets has to. Where it is needed to make the parser, it takes [`lazy`](#lazy).
+How deep that goes depends on the text, so there is a limit, mostly at some hundred brackets in each other. What is deeper is an error. For a long
+list there are [`many`](#many), [`separated`](#separated) and [`loop`](#loop), which have none.
+
+
+# Running one
+
+@docs Parser, run
+
+
+# What is wrong
+
+@docs Error, errorParts, errorToString
+
+
+# Steps
+
+@docs succeed, fail, failAt, map, andThen, lazy
+
+
+# Text
+
+@docs symbol, keyword, char, while, while1, sourceOf, spaces, end
+
+
+# Numbers
+
+@docs int, float
+
+
+# Choices and repetition
+
+@docs oneOf, try, optional, many, separated, loop, Step
+
+
+# Names and places
+
+@docs expecting, Offset, offset, column, position
+
+-}
+
+import Bytes exposing (Bytes)
+import Parser.Text as Text
+import Parser.Trouble as Trouble exposing (Hope(..), Trouble(..))
+
+
+
+-- WHAT A PARSER IS
+
+
+{-| Reads some text and gives a value, or says what is wrong.
+-}
+type Parser a
+    = Parser (Reads a)
+
+
+{-| Of the whole text, how many parsers called each other to get here, and the byte where it begins.
+-}
+type alias Reads a =
+    Bytes -> Int -> Int -> Outcome a
+
+
+{-| Where it ended, and what more could have been there. If the next step fails at the same place, the error names that too.
+
+Or where something is wrong. That is not always where the parser stopped, so whether others may be tried is said on its own.
+
+-}
+type Outcome a
+    = Good a Int (List Hope)
+    | Bad Next Int Trouble
+
+
+{-| What may follow a failure.
+-}
+type Next
+    = Others -- It read nothing, or `try` takes it back.
+    | NoOthers
+    | Nobody -- Not even `try` helps: it is too deep, or a mistake in the grammar.
+    deriving (Eq)
+
+
+instance Chain Parser where
+    andThen next (Parser one) =
+        Parser
+            (\source depth at ->
+                if depth > limit then
+                    tooDeep at
+
+                else
+                    case one source (depth + 1) at of
+                        Good a i hopes ->
+                            let
+                                (Parser two) =
+                                    next a
+                            in
+                            two source (depth + 1) i |> after at i hopes
+
+                        Bad others i trouble ->
+                            Bad others i trouble
+            )
+
+
+{-| The outcome of a step that began at `i`, as the outcome of all since `start`. `hopes` is what the step before it left.
+-}
+after : Int -> Int -> List Hope -> Outcome a -> Outcome a
+after start i hopes outcome =
+    case outcome of
+        Good a j left ->
+            Good a j (if j == i then Trouble.both hopes left else left)
+
+        Bad others j trouble ->
+            Bad (if others == Others && i > start then NoOthers else others) j (if j == i then Trouble.also hopes trouble else trouble)
+
+
+{-| How many parsers may call each other. It keeps the smallest stack there may be, of 1 MiB, from its end, also in a development build.
+-}
+limit : Int
+limit =
+    2000
+
+
+tooDeep : Int -> Outcome a
+tooDeep at =
+    Bad Nobody at (Failed [ "this is nested too deeply" ])
+
+
+{-| It would go on for ever.
+-}
+readNothing : Int -> Outcome a
+readNothing at =
+    Bad Nobody at (Failed [ "the parser repeats something that reads nothing" ])
+
+
+
+-- RUNNING ONE
+
+
+{-| Reads all of a text. If something is left, that is an error.
+-}
+run : Parser a -> String -> Result Error a
+run (Parser parse) text =
+    let
+        source =
+            Bytes.fromString text
+
+        stopped at trouble =
+            Err (Error source at trouble)
+    in
+    case parse source 0 0 of
+        Good a i hopes ->
+            if i == Bytes.width source then
+                Ok a
+
+            else
+                stopped i (Expected (Trouble.both hopes [ Named "the end" ]))
+
+        Bad _ i trouble ->
+            stopped i trouble
+
+
+
+-- WHAT IS WRONG
+
+
+{-| Where a text is wrong, and why.
+-}
+type Error
+    = Error Bytes Int Trouble
+
+
+{-| For a program that shows it in a way of its own. Lines and columns begin with 1, see [`position`](#position).
+-}
+errorParts : Error -> { offset : Offset, line : Int, column : Int, reason : String }
+errorParts (Error source at trouble) =
+    let
+        place =
+            Text.position source at
+    in
+    { offset = Offset at, line = place.line, column = place.column, reason = Trouble.toString (at == Bytes.width source) trouble }
+
+
+{-| As ``line 1, column 4: expected `,` or `]` ``.
+-}
+errorToString : Error -> String
+errorToString error =
+    let
+        parts =
+            errorParts error
+    in
+    "line " ++ String.fromInt parts.line ++ ", column " ++ String.fromInt parts.column ++ ": " ++ parts.reason
+
+
+
+-- STEPS
+
+
+{-| Reads nothing and gives this value, as the last step of a `do`.
+-}
+succeed : a -> Parser a
+succeed a =
+    Parser (\_ _ at -> Good a at [])
+
+
+{-| Reads nothing and is wrong, for this reason.
+-}
+fail : String -> Parser a
+fail reason =
+    Parser (\_ _ at -> Bad Others at (Failed [ reason ]))
+
+
+{-| As `fail`, for something that began before:
+
+    minute : Parser Int
+    minute =
+        do
+            start <- Parser.offset
+            n <- Parser.int
+            if n < 60 then
+                Parser.succeed n
+
+            else
+                Parser.failAt start "a minute is at most 59"
+
+-}
+failAt : Offset -> String -> Parser a
+failAt (Offset place) reason =
+    Parser (\_ _ _ -> Bad Others place (Failed [ reason ]))
+
+
+{-| Changes the value.
+-}
+map : (a -> b) -> Parser a -> Parser b
+map f (Parser parse) =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                case parse source (depth + 1) at of
+                    Good a i hopes ->
+                        Good (f a) i hopes
+
+                    Bad others i trouble ->
+                        Bad others i trouble
+        )
+
+
+{-| Goes on with a parser that depends on the value. It is what `do` is made of.
+-}
+andThen : (a -> Parser b) -> Parser a -> Parser b
+andThen next parser =
+    do
+        a <- parser
+        next a
+
+
+{-| A parser that is made only when it is needed, for one that names itself outside of a `do`:
+
+    type Tree
+        = Leaf Int
+        | Branch (List Tree)
+
+    tree : Parser Tree
+    tree =
+        Parser.oneOf
+            [ Parser.int |> Parser.map Leaf
+            , Parser.lazy (\_ -> branch) |> Parser.map Branch
+            ]
+
+-}
+lazy : (() -> Parser a) -> Parser a
+lazy make =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                let
+                    (Parser parse) =
+                        make ()
+                in
+                parse source (depth + 1) at
+        )
+
+
+
+-- TEXT
+
+
+{-| Exactly this text. It reads all of it or nothing, so `oneOf [ symbol "==", symbol "=" ]` needs no `try`.
+-}
+symbol : String -> Parser ()
+symbol text =
+    let
+        wanted =
+            Bytes.fromString text
+
+        missing =
+            Expected [ Quoted text ]
+    in
+    Parser
+        (\source _ at ->
+            if Text.isAt wanted at source then
+                Good () (at + Bytes.width wanted) []
+
+            else
+                Bad Others at missing
+        )
+
+
+{-| A word that ends there. The function says which characters go on with a word, so that `let` is not found in `letter`:
+
+    keyword : String -> Parser ()
+    keyword =
+        Parser.keyword (\c -> Char.isAlphaNum c || c == '_')
+
+-}
+keyword : (Char -> Bool) -> String -> Parser ()
+keyword isInName text =
+    let
+        wanted =
+            Bytes.fromString text
+
+        missing =
+            Expected [ Quoted text ]
+    in
+    Parser
+        (\source _ at ->
+            let
+                i =
+                    at + Bytes.width wanted
+            in
+            if Text.isAt wanted at source && Text.next isInName i source == i then
+                Good () i []
+
+            else
+                Bad Others at missing
+        )
+
+
+{-| One character for which this is true.
+-}
+char : (Char -> Bool) -> Parser Char
+char isRight =
+    Parser
+        (\source _ at ->
+            let
+                i =
+                    Text.next isRight at source
+            in
+            if i == at then
+                Bad Others at (Expected [])
+
+            else
+                Good (Text.charAt at source) i []
+        )
+
+
+{-| All characters for which this is true. There may be none.
+-}
+while : (Char -> Bool) -> Parser String
+while isRight =
+    Parser
+        (\source _ at ->
+            let
+                i =
+                    Text.past isRight at source
+            in
+            Good (Text.between at i source) i []
+        )
+
+
+{-| As `while`, but at least one.
+-}
+while1 : (Char -> Bool) -> Parser String
+while1 isRight =
+    Parser
+        (\source _ at ->
+            let
+                i =
+                    Text.past isRight at source
+            in
+            if i == at then
+                Bad Others at (Expected [])
+
+            else
+                Good (Text.between at i source) i []
+        )
+
+
+{-| The text that a parser reads, in place of its value.
+
+    -- 0x1f
+    hex : Parser String
+    hex =
+        Parser.sourceOf
+            (do
+                Parser.symbol "0x"
+                _ <- Parser.while1 Char.isHexDigit
+                Parser.succeed ()
+            )
+
+-}
+sourceOf : Parser a -> Parser String
+sourceOf (Parser parse) =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                case parse source (depth + 1) at of
+                    Good _ i hopes ->
+                        Good (Text.between at i source) i hopes
+
+                    Bad others i trouble ->
+                        Bad others i trouble
+        )
+
+
+{-| Spaces, tabs and ends of lines. There may be none.
+-}
+spaces : Parser ()
+spaces =
+    Parser (\source _ at -> Good () (Text.pastSpaces at source) [])
+
+
+{-| The end of the text. [`run`](#run) looks for it by itself.
+-}
+end : Parser ()
+end =
+    Parser
+        (\source _ at ->
+            if at == Bytes.width source then
+                Good () at []
+
+            else
+                Bad Others at (Expected [ Named "the end" ])
+        )
+
+
+
+-- NUMBERS
+
+
+{-| A whole number of digits, without a sign: a language says itself what `-` is. One that is too large for an `Int` is an error. It reads `12` of `12abc`.
+-}
+int : Parser Int
+int =
+    number "a whole number" Text.digits String.toInt
+
+
+{-| A number as `1`, `1.5` or `2e-3`, without a sign. One that is too large for a `Float` is an error. It reads `1` of `1..5`.
+-}
+float : Parser Float
+float =
+    number "a number" Text.decimal String.toFloat
+
+
+number : String -> (Int -> Bytes -> Int) -> (String -> Maybe a) -> Parser a
+number name past fromString =
+    Parser
+        (\source _ at ->
+            let
+                i =
+                    past at source
+            in
+            if i == at then
+                Bad Others at (Expected [ Named name ])
+
+            else
+                case fromString (Text.between at i source) of
+                    Just n ->
+                        Good n i []
+
+                    Nothing ->
+                        Bad NoOthers at (Failed [ "this number is too large" ])
+        )
+
+
+
+-- CHOICES
+
+
+{-| The first of these that fits. The next one is tried only if the one before has read nothing: once one has begun, it has to be right, and the error is where it
+is not. If two begin alike, begin with that before the choice, or see [`try`](#try).
+-}
+oneOf : List (Parser a) -> Parser a
+oneOf parsers =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                firstOf parsers source (depth + 1) at at (Expected [])
+        )
+
+
+{-| `trouble`, at `far`, is the furthest that those before came.
+-}
+firstOf : List (Parser a) -> Bytes -> Int -> Int -> Int -> Trouble -> Outcome a
+firstOf parsers source depth at far trouble =
+    case parsers of
+        [] ->
+            Bad Others far trouble
+
+        (Parser parse) :: rest ->
+            case parse source depth at of
+                Good a i hopes ->
+                    Good a i (if i == far then Trouble.both (Trouble.hopes trouble) hopes else hopes)
+
+                Bad Nobody i reason ->
+                    Bad Nobody i reason
+
+                Bad others i reason ->
+                    let
+                        most =
+                            max far i
+
+                        worst =
+                            if i > far then
+                                reason
+
+                            else if i < far then
+                                trouble
+
+                            else
+                                Trouble.either trouble reason
+                    in
+                    if others == Others then
+                        firstOf rest source depth at most worst
+
+                    else
+                        Bad NoOthers most worst
+
+
+{-| If it fails, it has read nothing, so that others may be tried. The error stays where it was.
+
+    Parser.oneOf [ Parser.try call, variable ]
+
+What one of these reads is then read again by the next. If they are in each other, that can double at each level, so do not use it on what both begin with if you can
+begin with that before the choice.
+
+-}
+try : Parser a -> Parser a
+try (Parser parse) =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                case parse source (depth + 1) at of
+                    Bad NoOthers i trouble ->
+                        Bad Others i trouble
+
+                    outcome ->
+                        outcome
+        )
+
+
+{-| `Nothing` if it does not fit. If it has begun, it has to be right.
+-}
+optional : Parser a -> Parser (Maybe a)
+optional (Parser parse) =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                case parse source (depth + 1) at of
+                    Good a i hopes ->
+                        Good (Just a) i hopes
+
+                    Bad Others i trouble ->
+                        Good Nothing at (hopesAt at i trouble)
+
+                    Bad others i trouble ->
+                        Bad others i trouble
+        )
+
+
+hopesAt : Int -> Int -> Trouble -> List Hope
+hopesAt at i trouble =
+    if i == at then
+        Trouble.hopes trouble
+
+    else
+        []
+
+
+
+-- REPETITION
+
+
+{-| As many of these as there are, also none. Each has to read something.
+-}
+many : Parser a -> Parser (List a)
+many (Parser parse) =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                more parse source (depth + 1) at [] []
+        )
+
+
+more : Reads a -> Bytes -> Int -> Int -> List Hope -> List a -> Outcome (List a)
+more parse source depth at hopes found =
+    case parse source depth at of
+        Good a i left ->
+            if i == at then
+                readNothing at
+
+            else
+                more parse source depth i left (List.push a found)
+
+        Bad Others i trouble ->
+            Good found at (Trouble.both hopes (hopesAt at i trouble))
+
+        Bad others i trouble ->
+            Bad others i trouble
+
+
+{-| These with something between them, also none. After a separator there has to be another one.
+
+    -- 1, 2, 3
+    numbers : Parser (List Int)
+    numbers =
+        Parser.separated (token ",") number
+
+-}
+separated : Parser separator -> Parser a -> Parser (List a)
+separated separator (Parser parse) =
+    let
+        (Parser pair) =
+            do
+                _ <- separator
+                Parser parse
+    in
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                case parse source (depth + 1) at of
+                    Good a i hopes ->
+                        more pair source (depth + 1) i hopes [ a ] |> after at i []
+
+                    Bad Others i trouble ->
+                        Good [] at (hopesAt at i trouble)
+
+                    Bad others i trouble ->
+                        Bad others i trouble
+        )
+
+
+{-| Whether a [`loop`](#loop) goes on.
+-}
+type Step state a
+    = Again state
+    | Done a
+
+
+{-| Repeats with a value that changes, as to add up from the left:
+
+    -- 1 + 2 + 3
+    sum : Parser Int
+    sum =
+        do
+            first <- number
+            Parser.loop first
+                (\total ->
+                    Parser.oneOf
+                        [ do
+                            token "+"
+                            n <- number
+                            Parser.succeed (Again (total + n))
+                        , Parser.succeed (Done total)
+                        ]
+                )
+
+Before each `Again` something has to be read.
+
+-}
+loop : state -> (state -> Parser (Step state a)) -> Parser a
+loop state step =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                turn step source (depth + 1) at at [] state
+        )
+
+
+turn : (state -> Parser (Step state a)) -> Bytes -> Int -> Int -> Int -> List Hope -> state -> Outcome a
+turn step source depth start at hopes state =
+    let
+        (Parser parse) =
+            step state
+    in
+    case parse source depth at of
+        Good (Again new) i left ->
+            if i == at then
+                readNothing at
+
+            else
+                turn step source depth start i left new
+
+        Good (Done a) i left ->
+            Good a i left |> after start at hopes
+
+        Bad others i trouble ->
+            Bad others i trouble |> after start at hopes
+
+
+
+-- NAMES AND PLACES
+
+
+{-| What to call it in an error if it is not there, in place of its parts: `expected a name`. If it has begun, the error is what is wrong in it.
+-}
+expecting : String -> Parser a -> Parser a
+expecting name (Parser parse) =
+    Parser
+        (\source depth at ->
+            if depth > limit then
+                tooDeep at
+
+            else
+                case parse source (depth + 1) at of
+                    Good a i hopes ->
+                        Good a i (if i == at && not (List.isEmpty hopes) then [ Named name ] else hopes)
+
+                    Bad others i trouble ->
+                        Bad others i (if i == at then Trouble.named name trouble else trouble)
+        )
+
+
+{-| A place in a text, to keep with what was read there. It is no `Int`, as it counts bytes, while `String.slice` counts characters.
+-}
+type Offset
+    = Offset Int
+    deriving (Eq, Ord)
+
+
+{-| Where the parser is now. It costs nothing, so a syntax tree can have one in each of its nodes.
+-}
+offset : Parser Offset
+offset =
+    Parser (\_ _ at -> Good (Offset at) at [])
+
+
+{-| The column of the next character, for a language where indentation counts. It takes as long as what is before it in its line, so ask at the start of a line and not
+for each word of a long one.
+-}
+column : Parser Int
+column =
+    Parser (\source _ at -> Good (Text.column source at) at [])
+
+
+{-| The line and the column of a place in the text it came from. Both begin with 1. A column is a character, also a tab, and only `\n` ends a line.
+-}
+position : String -> Offset -> { line : Int, column : Int }
+position text (Offset at) =
+    Text.position (Bytes.fromString text) at

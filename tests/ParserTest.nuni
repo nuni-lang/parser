@@ -1,0 +1,291 @@
+module ParserTest exposing (choices, deep, errors, numbers, places, repetition, texts)
+
+import Expect
+import Parser exposing (Parser, Step(..))
+import Test exposing (Test, describe, test)
+
+
+{-| What a parser makes of some texts.
+-}
+reads : String -> Parser a -> List ( String, Result String a ) -> Test
+reads name parser cases =
+    test name <|
+        \_ ->
+            List.map (\( text, _ ) -> ( text, run parser text )) cases |> Debug.toString |> Expect.equal (Debug.toString cases)
+
+
+run : Parser a -> String -> Result String a
+run parser text =
+    Parser.run parser text |> Result.mapError Parser.errorToString
+
+
+wrong : Int -> String -> Result String a
+wrong column reason =
+    Err ("line 1, column " ++ String.fromInt column ++ ": " ++ reason)
+
+
+symbols : String -> String -> Parser ()
+symbols one two =
+    do
+        Parser.symbol one
+        Parser.symbol two
+
+
+ab : Parser ()
+ab =
+    symbols "a" "b"
+
+
+ac : Parser ()
+ac =
+    symbols "a" "c"
+
+
+name_ : Parser String
+name_ =
+    Parser.while1 Char.isAlpha
+
+
+both : Parser a -> Parser b -> Parser ( a, b )
+both one two =
+    do
+        a <- one
+        b <- two
+        Parser.succeed ( a, b )
+
+
+texts : Test
+texts =
+    describe "text"
+        [ reads "exactly" (Parser.symbol "=>") [ ( "=>", Ok () ), ( "=", wrong 1 "expected `=>`" ), ( "", wrong 1 "expected `=>`" ), ( "=>x", wrong 3 "expected the end" ) ]
+        , reads "of several bytes" (symbols "é" "日") [ ( "é日", Ok () ), ( "éx", wrong 2 "expected `日`" ) ]
+        , reads "or none at all" (Parser.symbol "") [ ( "", Ok () ) ]
+        , reads "as a word" (both (Parser.keyword Char.isAlphaNum "let") (Parser.while (\_ -> True)))
+            [ ( "let", Ok ( (), "" ) ), ( "let x", Ok ( (), " x" ) ), ( "let→x", Ok ( (), "→x" ) ), ( "let\u{FFFF}", Ok ( (), "\u{FFFF}" ) ), ( "letter", wrong 1 "expected `let`" ), ( "le", wrong 1 "expected `let`" ) ]
+        , reads "as a word with others in it" (both (Parser.keyword (\c -> Char.isAlpha c || c == '-' || c == 'ñ') "let") (Parser.while (\_ -> True))) [ ( "let-x", wrong 1 "expected `let`" ), ( "letñ", wrong 1 "expected `let`" ) ]
+        , reads "of one character" (Parser.char (\c -> c > 'y')) [ ( "z", Ok 'z' ), ( "é", Ok 'é' ), ( "日", Ok '日' ), ( "😀", Ok '😀' ), ( "\u{FFFF}", Ok '\u{FFFF}' ), ( "a", wrong 1 "this does not belong here" ), ( "", wrong 1 "the text ends too soon" ) ]
+        , reads "of many" (both (Parser.while (\c -> c /= ';')) (Parser.while1 (\c -> c == ';' || c == '日'))) [ ( "aé日😀;日", Ok ( "aé日😀", ";日" ) ), ( ";", Ok ( "", ";" ) ), ( "a", wrong 2 "the text ends too soon" ) ]
+        , reads "as it was" (Parser.sourceOf (both Parser.float Parser.spaces)) [ ( "1.50 \t\u{000D}\n", Ok "1.50 \t\u{000D}\n" ), ( "x", wrong 1 "expected a number" ) ]
+        , reads "up to its end" (both Parser.spaces Parser.end) [ ( " ", Ok ( (), () ) ), ( " x", wrong 2 "expected the end" ) ]
+        ]
+
+
+numbers : Test
+numbers =
+    describe "a number"
+        [ reads "is whole" Parser.int
+            [ ( "0", Ok 0 ), ( "0012", Ok 12 ), ( "9223372036854775807", Ok 9223372036854775807 ), ( "9223372036854775808", wrong 1 "this number is too large" ), ( "-1", wrong 1 "expected a whole number" ), ( "1.5", wrong 2 "expected the end" ), ( "٣", wrong 1 "expected a whole number" ) ]
+        , reads "is not whole" Parser.float
+            [ ( "1", Ok 1 ), ( "1.5", Ok 1.5 ), ( "2e3", Ok 2000 ), ( "2E+3", Ok 2000 ), ( "25.5e-1", Ok 2.55 ), ( "1e400", wrong 1 "this number is too large" ), ( ".5", wrong 1 "expected a number" ) ]
+        , reads "leaves what is not of it" (both Parser.float (Parser.while (\_ -> True)))
+            [ ( "1..5", Ok ( 1, "..5" ) ), ( "1.x", Ok ( 1, ".x" ) ), ( "1em", Ok ( 1, "em" ) ), ( "1e+", Ok ( 1, "e+" ) ), ( "1.5e-x", Ok ( 1.5, "e-x" ) ) ]
+        , reads "that is too large is no reason to try others" (Parser.oneOf [ Parser.map toFloat Parser.int, Parser.float ]) [ ( "99999999999999999999", wrong 1 "this number is too large" ) ]
+        ]
+
+
+choices : Test
+choices =
+    describe "a choice"
+        [ reads "is the first that fits" (both (Parser.oneOf [ Parser.symbol "==", Parser.symbol "=" ]) (Parser.while (\_ -> True))) [ ( "==", Ok ( (), "" ) ), ( "=", Ok ( (), "" ) ), ( "=!", Ok ( (), "!" ) ), ( "!", wrong 1 "expected `==` or `=`" ) ]
+        , reads "is over once one has begun" (Parser.oneOf [ ab, ac ]) [ ( "ab", Ok () ), ( "ac", wrong 2 "expected `b`" ), ( "x", wrong 1 "expected `a`" ) ]
+        , reads "goes on after try" (Parser.oneOf [ Parser.try ab, ac ]) [ ( "ab", Ok () ), ( "ac", Ok () ), ( "ax", wrong 2 "expected `b` or `c`" ) ]
+        , reads "keeps the error of try" (Parser.oneOf [ Parser.try ab ]) [ ( "ax", wrong 2 "expected `b`" ), ( "", wrong 1 "expected `a`" ) ]
+        , reads "is about the furthest" (Parser.oneOf [ Parser.try (symbols "aa" "b"), Parser.try ac, Parser.symbol "x" ]) [ ( "aac", wrong 3 "expected `b`" ), ( "ab", wrong 2 "expected `c`" ) ]
+        , reads "is about the furthest, whichever is first" (Parser.oneOf [ Parser.symbol "x", Parser.try ac, Parser.try (symbols "aa" "b") ]) [ ( "aac", wrong 3 "expected `b`" ) ]
+        , reads "forgets what is behind once one fits" (both (Parser.oneOf [ Parser.try (symbols "aa" "b"), Parser.symbol "a" ]) (Parser.symbol "!")) [ ( "aac", wrong 2 "expected `!`" ) ]
+        , reads "keeps what is just there once one fits" (both (Parser.oneOf [ Parser.try ab, Parser.symbol "a" ]) (Parser.symbol "!")) [ ( "ax", wrong 2 "expected `b` or `!`" ) ]
+        , reads "of a step has begun if the step before has" (Parser.oneOf [ both (Parser.symbol "a") (Parser.try (Parser.symbol "b")) |> Parser.map (\_ -> ()), ac ]) [ ( "ac", wrong 2 "expected `b`" ) ]
+        , reads "of none is wrong" (Parser.oneOf [] |> Parser.map (\n -> n + 1)) [ ( "", wrong 1 "the text ends too soon" ) ]
+        , reads "may be none" (both (Parser.optional ab) (Parser.while (\_ -> True))) [ ( "ab", Ok ( Just (), "" ) ), ( "x", Ok ( Nothing, "x" ) ), ( "ax", wrong 2 "expected `b`" ) ]
+        , reads "says a reason before a name" (Parser.oneOf [ Parser.fail "no value", Parser.symbol "x" ]) [ ( "", wrong 1 "no value" ) ]
+        , reads "says a reason after a name" (Parser.oneOf [ Parser.symbol "x", Parser.fail "no value" ]) [ ( "", wrong 1 "no value" ), ( "x", Ok () ) ]
+        , reads "says all reasons" (Parser.oneOf [ Parser.fail "no value", Parser.fail "no name", Parser.fail "no value" ]) [ ( "", wrong 1 "no value or no name" ) ]
+        ]
+
+
+repetition : Test
+repetition =
+    let
+        comma =
+            Parser.symbol ","
+
+        item =
+            both (Parser.symbol "a") (Parser.optional (Parser.symbol "!")) |> Parser.map (\_ -> 'a')
+    in
+    describe "a repetition"
+        [ reads "takes all" (Parser.many (Parser.char Char.isDigit)) [ ( "", Ok [] ), ( "123", Ok [ '1', '2', '3' ] ), ( "12x", wrong 3 "expected the end" ) ]
+        , reads "knows what more there could have been" (Parser.many item) [ ( "a?", wrong 2 "expected `!`, `a` or the end" ), ( "aa!?", wrong 4 "expected `a` or the end" ) ]
+        , reads "ends where one has begun" (Parser.many ab) [ ( "aba", wrong 4 "expected `b`" ), ( "abab", Ok [ (), () ] ) ]
+        , reads "gives back what try took" (both (Parser.many (Parser.try ab)) ac) [ ( "ababac", Ok ( [ (), () ], () ) ), ( "abax", wrong 4 "expected `c`" ) ]
+        , reads "has to read something" (Parser.many (Parser.optional Parser.int)) [ ( "", wrong 1 "the parser repeats something that reads nothing" ), ( "1x", wrong 2 "the parser repeats something that reads nothing" ) ]
+        , reads "of nothing is caught by no one" (Parser.oneOf [ Parser.try (Parser.optional (Parser.expecting "x" (Parser.many (Parser.succeed ())))) |> Parser.map (\_ -> ()), Parser.succeed () ]) [ ( "", wrong 1 "the parser repeats something that reads nothing" ) ]
+        , reads "of nothing is caught by no one around a choice" (Parser.oneOf [ Parser.try (Parser.oneOf [ Parser.many (Parser.succeed ()) ]), Parser.succeed [] ]) [ ( "", wrong 1 "the parser repeats something that reads nothing" ) ]
+        , reads "forgets what is behind once it ends" (both (Parser.many (Parser.try ab)) (Parser.symbol "!")) [ ( "abac", wrong 3 "expected `!`" ) ]
+        , reads "has something between" (Parser.separated comma Parser.int) [ ( "", Ok [] ), ( "1", Ok [ 1 ] ), ( "1,2,3", Ok [ 1, 2, 3 ] ), ( "1,", wrong 3 "expected a whole number" ), ( ",1", wrong 1 "expected a whole number or the end" ), ( "1;", wrong 2 "expected `,` or the end" ) ]
+        , reads "may have empty ones" (Parser.separated (Parser.symbol "|") (Parser.while Char.isAlpha)) [ ( "|a|", Ok [ "", "a", "" ] ), ( "", Ok [ "" ] ) ]
+        , reads "knows what more there could have been between" (Parser.separated comma item) [ ( "a?", wrong 2 "expected `!`, `,` or the end" ), ( "a,a?", wrong 4 "expected `!`, `,` or the end" ) ]
+        , reads "may have nothing between, but then something else" (Parser.separated Parser.spaces (Parser.char Char.isAlpha)) [ ( "ab c", Ok [ 'a', 'b', 'c' ] ) ]
+        , reads "has to go on between" (Parser.separated Parser.spaces (Parser.while Char.isAlpha)) [ ( "ab", wrong 3 "the parser repeats something that reads nothing" ) ]
+        , reads "adds up" sum [ ( "1", Ok 1 ), ( "7-2-1", Ok 4 ), ( "7-", wrong 3 "expected a whole number" ), ( "7-2x", wrong 4 "expected `-` or the end" ) ]
+        , reads "knows all operators" (sumOf product) [ ( "1?", wrong 2 "expected `*`, `-` or the end" ), ( "3-2?", wrong 4 "expected `*`, `-` or the end" ), ( "2*3-2*2", Ok 2 ) ]
+        , reads "has to go on in each round" (Parser.loop 3 (\n -> Parser.succeed (if n == 0 then Done n else Again (n - 1)))) [ ( "", wrong 1 "the parser repeats something that reads nothing" ) ]
+        , reads "has begun after its first round" (Parser.oneOf [ Parser.loop () (\_ -> Parser.symbol "a" |> Parser.map Again), Parser.symbol "aa" ]) [ ( "aa", wrong 3 "expected `a`" ), ( "b", wrong 1 "expected `a` or `aa`" ) ]
+        ]
+
+
+sum : Parser Int
+sum =
+    sumOf Parser.int
+
+
+sumOf : Parser Int -> Parser Int
+sumOf below =
+    do
+        first <- below
+        Parser.loop first
+            (\left ->
+                Parser.oneOf
+                    [ do
+                        Parser.symbol "-"
+                        right <- below
+                        Parser.succeed (Again (left - right))
+                    , Parser.succeed (Done left)
+                    ]
+            )
+
+
+product : Parser Int
+product =
+    Parser.separated (Parser.symbol "*") Parser.int |> Parser.map List.product
+
+
+errors : Test
+errors =
+    describe "an error"
+        [ reads "has a name" (Parser.expecting "a name" name_) [ ( "a", Ok "a" ), ( "1", wrong 1 "expected a name" ), ( "a1", wrong 2 "expected the end" ) ]
+        , reads "has a name for what is not there at all" (Parser.expecting "a pair" ab) [ ( "x", wrong 1 "expected a pair" ), ( "ax", wrong 2 "expected `b`" ) ]
+        , reads "has no name for what try took back" (Parser.expecting "a pair" (Parser.try ab)) [ ( "ax", wrong 2 "expected `b`" ) ]
+        , reads "has a name for what may be none" (Parser.expecting "a sign" (Parser.optional (Parser.symbol "-"))) [ ( "x", wrong 1 "expected a sign or the end" ) ]
+        , reads "has no name for what is never there" (Parser.expecting "a name" (Parser.succeed ())) [ ( "x", wrong 1 "expected the end" ) ]
+        , reads "has no name for what it lacks at its end" (Parser.expecting "a pair" (both ab (Parser.optional (Parser.symbol "!")))) [ ( "ab?", wrong 3 "expected `!` or the end" ) ]
+        , reads "keeps a reason" (Parser.expecting "a name" (Parser.fail "no names today")) [ ( "x", wrong 1 "no names today" ) ]
+        , reads "says each once" (Parser.oneOf [ ab, ac, Parser.symbol "x" ]) [ ( "", wrong 1 "expected `a` or `x`" ) ]
+        , reads "is where something began" minute [ ( "59", Ok 59 ), ( "75", wrong 1 "a minute is at most 59" ), ( "x", wrong 1 "expected a whole number" ) ]
+        , reads "of before is a reason to try others if nothing was read" (Parser.oneOf [ Parser.andThen (\start -> Parser.failAt start "not today") Parser.offset, Parser.succeed () ]) [ ( "", Ok () ) ]
+        , reads "of before is no reason to try others" (Parser.oneOf [ minute, Parser.succeed 0 ]) [ ( "75", wrong 1 "a minute is at most 59" ), ( "", Ok 0 ) ]
+        , test "has its parts" <|
+            \_ -> Parser.run ab "a\nb" |> Result.mapError Parser.errorParts |> Result.mapError (\{ line, column, reason } -> ( line, column, reason )) |> Expect.equal (Err ( 1, 2, "expected `b`" ))
+        , test "has the place of its text" <|
+            \_ ->
+                let
+                    text =
+                        "é\n日x"
+                in
+                case Parser.run (Parser.while (\c -> c /= 'x')) text |> Result.mapError Parser.errorParts of
+                    Err parts ->
+                        Expect.equal ( { line = 2, column = 2 }, 2, 2 ) ( Parser.position text parts.offset, parts.line, parts.column )
+
+                    Ok _ ->
+                        Expect.fail "there is an `x`"
+        ]
+
+
+minute : Parser Int
+minute =
+    do
+        start <- Parser.offset
+        n <- Parser.int
+        if n < 60 then
+            Parser.succeed n
+
+        else
+            Parser.failAt start "a minute is at most 59"
+
+
+places : Test
+places =
+    let
+        text =
+            "a é\u{000D}\n\t日😀\n\nz"
+
+        all =
+            Parser.many
+                (do
+                    at <- Parser.offset
+                    column <- Parser.column
+                    c <- Parser.char (\_ -> True)
+                    Parser.succeed ( c, at, column )
+                )
+    in
+    describe "a place"
+        [ test "is a line and a column of characters" <|
+            \_ ->
+                Parser.run all text
+                    |> Result.withDefault []
+                    |> List.map (\( c, at, _ ) -> ( c, (Parser.position text at).line, (Parser.position text at).column ))
+                    |> Expect.equal [ ( 'a', 1, 1 ), ( ' ', 1, 2 ), ( 'é', 1, 3 ), ( '\u{000D}', 1, 4 ), ( '\n', 1, 5 ), ( '\t', 2, 1 ), ( '日', 2, 2 ), ( '😀', 2, 3 ), ( '\n', 2, 4 ), ( '\n', 3, 1 ), ( 'z', 4, 1 ) ]
+        , test "has the column that the parser says" <|
+            \_ -> Parser.run all text |> Result.withDefault [] |> List.filter (\( _, at, column ) -> (Parser.position text at).column /= column) |> Expect.equal []
+        , test "has an order" <|
+            \_ ->
+                let
+                    offsets =
+                        Parser.run all text |> Result.withDefault [] |> List.map (\( _, at, _ ) -> at)
+                in
+                Expect.equal offsets (List.sort (List.reverse offsets))
+        ]
+
+
+{-| None of these goes through a choice, or it is a different one each time.
+-}
+deep : Test
+deep =
+    let
+        ends name parser text =
+            test name <|
+                \_ ->
+                    case Parser.run parser text of
+                        Err error ->
+                            Expect.equal "this is nested too deeply" (Parser.errorParts error).reason
+
+                        Ok _ ->
+                            Expect.fail "it ended"
+
+        many n =
+            String.repeat n "("
+    in
+    describe "too deep"
+        [ ends "is an error" brackets (many 100000)
+        , ends "is one of steps too" steps ""
+        , ends "is one of lazy too" endless ""
+        , ends "is caught by no one" (Parser.oneOf [ Parser.try (Parser.optional (Parser.many brackets)) |> Parser.map (\_ -> 0), Parser.succeed 0 ]) (many 100000)
+        , test "are not some hundred" <| \_ -> Parser.run brackets (many 300 ++ "x" ++ String.repeat 300 ")") |> Result.toMaybe |> Expect.equal (Just 300)
+        , test "is no long list" <| \_ -> Parser.run (Parser.separated (Parser.symbol ",") Parser.int) (String.repeat 100000 "1," ++ "1") |> Result.map List.length |> Result.toMaybe |> Expect.equal (Just 100001)
+        , test "is no long sum" <| \_ -> Parser.run sum ("100000" ++ String.repeat 100000 "-1") |> Result.toMaybe |> Expect.equal (Just 0)
+        ]
+
+
+brackets : Parser Int
+brackets =
+    do
+        c <- Parser.char (\c_ -> c_ == '(' || c_ == 'x')
+        if c == '(' then
+            do
+                n <- brackets
+                Parser.symbol ")"
+                Parser.succeed (n + 1)
+
+        else
+            Parser.succeed 0
+
+
+steps : Parser Int
+steps =
+    do
+        Parser.succeed ()
+        steps
+
+
+endless : Parser Int
+endless =
+    Parser.lazy (\_ -> endless)
