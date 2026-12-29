@@ -1,4 +1,4 @@
-module Parser.Text exposing (between, charAt, column, decimal, digits, isAt, next, past, pastSpaces, position)
+module Parser.Text exposing (between, charAt, column, decimal, digits, isAt, next, past, pastSpaces, position, upTo)
 
 {-| Looks at the bytes of a text. All of them are from a `String`, so they are right UTF-8, and each place here is the start of a character or the end.
 -}
@@ -96,6 +96,21 @@ past isRight at source =
 
     else
         past isRight i source
+
+
+{-| The place of the first of these characters, or the end.
+-}
+upTo : List Char -> Int -> Bytes -> Int
+upTo ends =
+    if List.all (\c -> Char.toCode c < 128) ends then
+        let
+            wanted =
+                Bytes.fromList (List.map Char.toCode ends)
+        in
+        \at source -> Bytes.indexOfAny wanted at source |> Maybe.withDefault (Bytes.width source)
+
+    else
+        past (\c -> not (List.member c ends))
 
 
 pastSpaces : Int -> Bytes -> Int

@@ -2,7 +2,7 @@ module Parser exposing
     ( Parser, run
     , Error, errorParts, errorToString
     , succeed, fail, failAt, map, andThen, lazy
-    , symbol, keyword, char, while, while1, sourceOf, spaces, end
+    , symbol, keyword, char, while, while1, until, until1, sourceOf, spaces, end
     , int, float
     , oneOf, try, optional, many, separated, loop, Step(..)
     , expecting, Offset, offset, column, position
@@ -57,7 +57,7 @@ list there are [`many`](#many), [`separated`](#separated) and [`loop`](#loop), w
 
 # Text
 
-@docs symbol, keyword, char, while, while1, sourceOf, spaces, end
+@docs symbol, keyword, char, while, while1, until, until1, sourceOf, spaces, end
 
 
 # Numbers
@@ -78,7 +78,7 @@ list there are [`many`](#many), [`separated`](#separated) and [`loop`](#loop), w
 
 import Bytes exposing (Bytes)
 import Parser.Text as Text
-import Parser.Trouble as Trouble exposing (Hope(..), Trouble(..))
+import Parser.Trouble as Trouble exposing (Trouble(..))
 
 
 
@@ -103,7 +103,7 @@ Or where something is wrong. That is not always where the parser stopped, so whe
 
 -}
 type Outcome a
-    = Good a Int (List Hope)
+    = Good a Int (Trouble)
     | Bad Next Int Trouble
 
 
@@ -139,14 +139,14 @@ instance Chain Parser where
 
 {-| The outcome of a step that began at `i`, as the outcome of all since `start`. `hopes` is what the step before it left.
 -}
-after : Int -> Int -> List Hope -> Outcome a -> Outcome a
+after : Int -> Int -> Trouble -> Outcome a -> Outcome a
 after start i hopes outcome =
     case outcome of
         Good a j left ->
-            Good a j (if j == i then Trouble.both hopes left else left)
+            Good a j (if j == i then Trouble.either hopes left else left)
 
         Bad others j trouble ->
-            Bad (if others == Others && i > start then NoOthers else others) j (if j == i then Trouble.also hopes trouble else trouble)
+            Bad (if others == Others && i > start then NoOthers else others) j (if j == i then Trouble.either hopes trouble else trouble)
 
 
 {-| How many parsers may call each other. It keeps the smallest stack there may be, of 1 MiB, from its end, also in a development build.
@@ -158,14 +158,14 @@ limit =
 
 tooDeep : Int -> Outcome a
 tooDeep at =
-    Bad Nobody at (Failed [ "this is nested too deeply" ])
+    Bad Nobody at (Failed "this is nested too deeply" Unknown)
 
 
 {-| It would go on for ever.
 -}
 readNothing : Int -> Outcome a
 readNothing at =
-    Bad Nobody at (Failed [ "the parser repeats something that reads nothing" ])
+    Bad Nobody at (Failed "the parser repeats something that reads nothing" Unknown)
 
 
 
@@ -189,7 +189,7 @@ run (Parser parse) text =
                 Ok a
 
             else
-                stopped i (Expected (Trouble.both hopes [ Named "the end" ]))
+                stopped i (Trouble.either hopes (Named "the end" Unknown))
 
         Bad _ i trouble ->
             stopped i trouble
@@ -235,14 +235,14 @@ errorToString error =
 -}
 succeed : a -> Parser a
 succeed a =
-    Parser (\_ _ at -> Good a at [])
+    Parser (\_ _ at -> Good a at Unknown)
 
 
 {-| Reads nothing and is wrong, for this reason.
 -}
 fail : String -> Parser a
 fail reason =
-    Parser (\_ _ at -> Bad Others at (Failed [ reason ]))
+    Parser (\_ _ at -> Bad Others at (Failed reason Unknown))
 
 
 {-| As `fail`, for something that began before:
@@ -261,7 +261,7 @@ fail reason =
 -}
 failAt : Offset -> String -> Parser a
 failAt (Offset place) reason =
-    Parser (\_ _ _ -> Bad Others place (Failed [ reason ]))
+    Parser (\_ _ _ -> Bad Others place (Failed reason Unknown))
 
 
 {-| Changes the value.
@@ -335,12 +335,12 @@ symbol text =
             Bytes.fromString text
 
         missing =
-            Expected [ Quoted text ]
+            Quoted text Unknown
     in
     Parser
         (\source _ at ->
             if Text.isAt wanted at source then
-                Good () (at + Bytes.width wanted) []
+                Good () (at + Bytes.width wanted) Unknown
 
             else
                 Bad Others at missing
@@ -361,7 +361,7 @@ keyword isInName text =
             Bytes.fromString text
 
         missing =
-            Expected [ Quoted text ]
+            Quoted text Unknown
     in
     Parser
         (\source _ at ->
@@ -370,7 +370,7 @@ keyword isInName text =
                     at + Bytes.width wanted
             in
             if Text.isAt wanted at source && Text.next isInName i source == i then
-                Good () i []
+                Good () i Unknown
 
             else
                 Bad Others at missing
@@ -388,10 +388,10 @@ char isRight =
                     Text.next isRight at source
             in
             if i == at then
-                Bad Others at (Expected [ Unnamed ])
+                Bad Others at (Unnamed Unknown)
 
             else
-                Good (Text.charAt at source) i []
+                Good (Text.charAt at source) i Unknown
         )
 
 
@@ -405,7 +405,7 @@ while isRight =
                 i =
                     Text.past isRight at source
             in
-            Good (Text.between at i source) i []
+            Good (Text.between at i source) i Unknown
         )
 
 
@@ -420,10 +420,66 @@ while1 isRight =
                     Text.past isRight at source
             in
             if i == at then
-                Bad Others at (Expected [ Unnamed ])
+                Bad Others at (Unnamed Unknown)
 
             else
-                Good (Text.between at i source) i []
+                Good (Text.between at i source) i Unknown
+        )
+
+
+{-| All characters up to one of these, which is left, or to the end of the text. There may be none before it.
+
+    -- # A comment
+    comment : Parser String
+    comment =
+        do
+            Parser.symbol "#"
+            Parser.until [ '\n' ]
+
+This is for text that is often long, such as a comment: if all of these are ASCII, it can look at several bytes at once. For words and other short texts, [`while`](#while) is faster.
+
+-}
+until : List Char -> Parser String
+until ends =
+    let
+        find =
+            Text.upTo ends
+    in
+    Parser
+        (\source _ at ->
+            let
+                i =
+                    find at source
+            in
+            Good (Text.between at i source) i Unknown
+        )
+
+
+{-| As `until`, but at least one. So another parser can follow for what it stops at:
+
+    -- What is between two quotes, with `\"` in it
+    part : Parser String
+    part =
+        Parser.oneOf [ Parser.until1 [ '"', '\\' ], escape ]
+
+-}
+until1 : List Char -> Parser String
+until1 ends =
+    let
+        find =
+            Text.upTo ends
+    in
+    Parser
+        (\source _ at ->
+            let
+                i =
+                    find at source
+            in
+            if i == at then
+                Bad Others at (Unnamed Unknown)
+
+            else
+                Good (Text.between at i source) i Unknown
         )
 
 
@@ -461,7 +517,7 @@ sourceOf (Parser parse) =
 -}
 spaces : Parser ()
 spaces =
-    Parser (\source _ at -> Good () (Text.pastSpaces at source) [])
+    Parser (\source _ at -> Good () (Text.pastSpaces at source) Unknown)
 
 
 {-| The end of the text. [`run`](#run) looks for it by itself.
@@ -471,10 +527,10 @@ end =
     Parser
         (\source _ at ->
             if at == Bytes.width source then
-                Good () at []
+                Good () at Unknown
 
             else
-                Bad Others at (Expected [ Named "the end" ])
+                Bad Others at (Named "the end" Unknown)
         )
 
 
@@ -505,15 +561,15 @@ number name past fromString =
                     past at source
             in
             if i == at then
-                Bad Others at (Expected [ Named name ])
+                Bad Others at (Named name Unknown)
 
             else
                 case fromString (Text.between at i source) of
                     Just n ->
-                        Good n i []
+                        Good n i Unknown
 
                     Nothing ->
-                        Bad NoOthers at (Failed [ "this number is too large" ])
+                        Bad NoOthers at (Failed "this number is too large" Unknown)
         )
 
 
@@ -552,7 +608,7 @@ firstOf parsers source depth at failures =
                     furthest Others i trouble before
 
                 None ->
-                    Bad Others at (Expected [ Unnamed ])
+                    Bad Others at (Unnamed Unknown)
 
         (Parser parse) :: rest ->
             case parse source depth at of
@@ -571,14 +627,14 @@ firstOf parsers source depth at failures =
 
 {-| Before `hopes`, what they could have read at this place.
 -}
-hopesOf : Failures -> Int -> List Hope -> List Hope
+hopesOf : Failures -> Int -> Trouble -> Trouble
 hopesOf failures at hopes =
     case failures of
         None ->
             hopes
 
         Failure i trouble before ->
-            hopesOf before at (if i == at then Trouble.both (Trouble.hopes trouble) hopes else hopes)
+            hopesOf before at (if i == at then Trouble.either (Trouble.hopes trouble) hopes else hopes)
 
 
 furthest : Next -> Int -> Trouble -> Failures -> Outcome a
@@ -645,13 +701,13 @@ optional (Parser parse) =
         )
 
 
-hopesAt : Int -> Int -> Trouble -> List Hope
+hopesAt : Int -> Int -> Trouble -> Trouble
 hopesAt at i trouble =
     if i == at then
         Trouble.hopes trouble
 
     else
-        []
+        Unknown
 
 
 
@@ -668,11 +724,11 @@ many (Parser parse) =
                 tooDeep at
 
             else
-                more parse source (depth + 1) at [] []
+                more parse source (depth + 1) at Unknown []
         )
 
 
-more : Reads a -> Bytes -> Int -> Int -> List Hope -> List a -> Outcome (List a)
+more : Reads a -> Bytes -> Int -> Int -> Trouble -> List a -> Outcome (List a)
 more parse source depth at hopes found =
     case parse source depth at of
         Good a i left ->
@@ -683,7 +739,7 @@ more parse source depth at hopes found =
                 more parse source depth i left (List.push a found)
 
         Bad Others i trouble ->
-            Good found at (Trouble.both hopes (hopesAt at i trouble))
+            Good found at (Trouble.either hopes (hopesAt at i trouble))
 
         Bad others i trouble ->
             Bad others i trouble
@@ -713,7 +769,7 @@ separated separator (Parser parse) =
             else
                 case parse source (depth + 1) at of
                     Good a i hopes ->
-                        more pair source (depth + 1) i hopes [ a ] |> after at i []
+                        more pair source (depth + 1) i hopes [ a ] |> after at i Unknown
 
                     Bad Others i trouble ->
                         Good [] at (hopesAt at i trouble)
@@ -759,11 +815,11 @@ loop state step =
                 tooDeep at
 
             else
-                turn step source (depth + 1) at at [] state
+                turn step source (depth + 1) at at Unknown state
         )
 
 
-turn : (state -> Parser (Step state a)) -> Bytes -> Int -> Int -> Int -> List Hope -> state -> Outcome a
+turn : (state -> Parser (Step state a)) -> Bytes -> Int -> Int -> Int -> Trouble -> state -> Outcome a
 turn step source depth start at hopes state =
     let
         (Parser parse) =
@@ -800,7 +856,7 @@ expecting name (Parser parse) =
             else
                 case parse source (depth + 1) at of
                     Good a i hopes ->
-                        Good a i (if i == at && not (List.isEmpty hopes) then [ Named name ] else hopes)
+                        Good a i (if i == at && hopes /= Unknown then Named name Unknown else hopes)
 
                     Bad others i trouble ->
                         Bad others i (if i == at then Trouble.named name trouble else trouble)
@@ -818,7 +874,7 @@ type Offset
 -}
 offset : Parser Offset
 offset =
-    Parser (\_ _ at -> Good (Offset at) at [])
+    Parser (\_ _ at -> Good (Offset at) at Unknown)
 
 
 {-| The column of the next character, for a language where indentation counts. It takes as long as what is before it in its line, so ask at the start of a line and not
@@ -826,7 +882,7 @@ for each word of a long one.
 -}
 column : Parser Int
 column =
-    Parser (\source _ at -> Good (Text.column source at) at [])
+    Parser (\source _ at -> Good (Text.column source at) at Unknown)
 
 
 {-| The line and the column of a place in the text it came from. Both begin with 1. A column is a character, also a tab, and only `\n` ends a line.

@@ -77,7 +77,7 @@ line 1, column 7: expected `+` or `)`
 - **`oneOf` does not go back by itself**: once a parser has read something, it has to be right. `try` allows it to go back.
 - **No text ends the program** while it is read: what is nested too deeply is an error, and so is a repetition that would go on for ever. But `try` around what two parsers begin with can take
   very long, as it is read again at each level.
-- **Speed**: a JSON file of 9.4 MB in 0.21 s, where the same with Rust's `nom` takes 0.06 s and nuni's own `Json` 0.02 s. For JSON, CSV, TOML, YAML and XML there are readers
+- **Speed**: a JSON file of 9.4 MB in 0.21 s with nuni 0.1.0-alpha.5, and in 0.11 s with the compiler that comes after it, where the same with Rust's `nom` takes 0.06 s and nuni's own `Json` 0.02 s. For JSON, CSV, TOML, YAML and XML there are readers
   already.
 
 All of it: `nuni doc Parser`.

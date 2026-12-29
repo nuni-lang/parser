@@ -1,114 +1,129 @@
-module Parser.Trouble exposing (Hope(..), Trouble(..), also, both, either, hopes, named, toString)
+module Parser.Trouble exposing (Trouble(..), either, hopes, named, toString)
 
 {-| What to say about a text that is wrong.
 -}
 
 
-{-| What could have been at a place.
+{-| What could have been at a place, one after the other, or reasons why it is wrong there. A reason says more, so there are never both in one.
+
+It is a chain and no list, as a parser makes and gives on one at each step: this is a single word, and nothing at all for `Unknown`.
+
 -}
-type Hope
-    = Quoted String
-    | Named String
-    | Unnamed -- Some character that a function allows.
+type Trouble
+    = Unknown
+    | Quoted String Trouble
+    | Named String Trouble
+    | Unnamed Trouble -- Some character that a function allows.
+    | Failed String Trouble
     deriving (Eq)
 
 
-{-| Why it is wrong at a place: something was expected, or a reason was given.
--}
-type Trouble
-    = Expected (List Hope)
-    | Failed (List String)
-
-
-{-| Mostly one is empty.
--}
-both : List a -> List a -> List a
-both one other =
-    if List.isEmpty one then
-        other
-
-    else if List.isEmpty other then
-        one
-
-    else
-        one ++ other
-
-
-hopes : Trouble -> List Hope
-hopes trouble =
-    case trouble of
-        Expected names ->
-            names
-
-        Failed _ ->
-            []
-
-
-{-| Adds what else could have been there. A reason says more than that.
--}
-also : List Hope -> Trouble -> Trouble
-also before trouble =
-    either (Expected before) trouble
-
-
-{-| Of two parsers that failed at the same place.
+{-| Of two parsers at the same place.
 -}
 either : Trouble -> Trouble -> Trouble
 either one other =
     case ( one, other ) of
-        ( Expected a, Expected b ) ->
-            Expected (both a b)
+        ( Unknown, _ ) ->
+            other
 
-        ( Failed a, Failed b ) ->
-            Failed (both a b)
-
-        ( Failed _, _ ) ->
+        ( _, Unknown ) ->
             one
 
-        _ ->
+        ( Failed _ _, Failed _ _ ) ->
+            append one other
+
+        ( Failed _ _, _ ) ->
+            one
+
+        ( _, Failed _ _ ) ->
             other
+
+        _ ->
+            append one other
+
+
+append : Trouble -> Trouble -> Trouble
+append one other =
+    case one of
+        Unknown ->
+            other
+
+        Quoted text rest ->
+            Quoted text (append rest other)
+
+        Named name rest ->
+            Named name (append rest other)
+
+        Unnamed rest ->
+            Unnamed (append rest other)
+
+        Failed reason rest ->
+            Failed reason (append rest other)
+
+
+{-| Without reasons, which are of no use once something else fits.
+-}
+hopes : Trouble -> Trouble
+hopes trouble =
+    case trouble of
+        Failed _ _ ->
+            Unknown
+
+        _ ->
+            trouble
 
 
 named : String -> Trouble -> Trouble
 named name trouble =
     case trouble of
-        Expected _ ->
-            Expected [ Named name ]
-
-        Failed _ ->
+        Failed _ _ ->
             trouble
+
+        _ ->
+            Named name Unknown
 
 
 toString : Bool -> Trouble -> String
 toString isAtEnd trouble =
+    case ( trouble, texts [] trouble ) of
+        ( Failed _ _, reasons ) ->
+            String.join " or " reasons
+
+        ( _, [] ) ->
+            if isAtEnd then
+                "the text ends too soon"
+
+            else
+                "this does not belong here"
+
+        ( _, names ) ->
+            "expected " ++ listed names
+
+
+{-| What it says, each once.
+-}
+texts : List String -> Trouble -> List String
+texts found trouble =
+    let
+        with text =
+            if List.member text found then
+                found
+
+            else
+                List.push text found
+    in
     case trouble of
-        Failed reasons ->
-            String.join " or " (unique reasons)
+        Unknown ->
+            found
 
-        Expected all ->
-            case List.filterMap nameOf all |> unique of
-                [] ->
-                    if isAtEnd then
-                        "the text ends too soon"
+        Quoted text rest ->
+            texts (with ("`" ++ String.concat (List.map visible (String.toList text)) ++ "`")) rest
 
-                    else
-                        "this does not belong here"
+        Named text rest | Failed text rest ->
+            texts (with text) rest
 
-                names ->
-                    "expected " ++ listed names
-
-
-nameOf : Hope -> Maybe String
-nameOf hope =
-    case hope of
-        Quoted text ->
-            Just ("`" ++ String.concat (List.map visible (String.toList text)) ++ "`")
-
-        Named name ->
-            Just name
-
-        Unnamed ->
-            Nothing
+        Unnamed rest ->
+            texts found rest
 
 
 {-| So that the message stays on its line, and what is within the quotes is clear.
@@ -145,8 +160,3 @@ listed names =
 
         _ ->
             String.concat names
-
-
-unique : Eq a => List a -> List a
-unique all =
-    List.foldl (\one found -> if List.member one found then found else List.push one found) [] all

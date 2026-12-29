@@ -65,6 +65,24 @@ texts =
         , reads "as a word with others in it" (both (Parser.keyword (\c -> Char.isAlpha c || c == '-' || c == 'ñ') "let") (Parser.while (\_ -> True))) [ ( "let-x", wrong 1 "expected `let`" ), ( "letñ", wrong 1 "expected `let`" ) ]
         , reads "of one character" (Parser.char (\c -> c > 'y')) [ ( "z", Ok 'z' ), ( "é", Ok 'é' ), ( "日", Ok '日' ), ( "😀", Ok '😀' ), ( "\u{FFFF}", Ok '\u{FFFF}' ), ( "a", wrong 1 "this does not belong here" ), ( "", wrong 1 "the text ends too soon" ) ]
         , reads "of many" (both (Parser.while (\c -> c /= ';')) (Parser.while1 (\c -> c == ';' || c == '日'))) [ ( "aé日😀;日", Ok ( "aé日😀", ";日" ) ), ( ";", Ok ( "", ";" ) ), ( "a", wrong 2 "the text ends too soon" ) ]
+        , reads "up to one of some" (both (Parser.until [ '"', '\\' ]) rest) [ ( "aé日😀\"b", Ok ( "aé日😀", "\"b" ) ), ( "ab\\\"", Ok ( "ab", "\\\"" ) ), ( "\"", Ok ( "", "\"" ) ), ( "", Ok ( "", "" ) ), ( "to the end", Ok ( "to the end", "" ) ) ]
+        , reads "up to one of some that are not ASCII" (both (Parser.until [ 'é', ';' ]) rest) [ ( "aèé", Ok ( "aè", "é" ) ), ( "a;é", Ok ( "a", ";é" ) ), ( "aèê", Ok ( "aèê", "" ) ) ]
+        , reads "up to one of some, but at least one" (both (Parser.until1 [ '"' ]) rest) [ ( "aé\"", Ok ( "aé", "\"" ) ), ( "a", Ok ( "a", "" ) ), ( "\"", wrong 1 "this does not belong here" ), ( "", wrong 1 "the text ends too soon" ) ]
+        , reads "up to one of some, or what follows" (Parser.many (Parser.oneOf [ Parser.until1 [ 'é' ], Parser.map (\_ -> "!") (Parser.symbol "é") ])) [ ( "aééb", Ok [ "a", "!", "!", "b" ] ), ( "", Ok [] ) ]
+        , reads "up to none" (both (Parser.until []) rest) [ ( "ab", Ok ( "ab", "" ) ) ]
+        , reads "only from where it is" (both (Parser.symbol "\"") (both (Parser.until [ '"' ]) rest)) [ ( "\"a\"", Ok ( (), ( "a", "\"" ) ) ) ]
+        , test "up to one of some as `while` does, at any distance" <|
+            \_ ->
+                List.range 0 70
+                    |> List.filter
+                        (\n ->
+                            let
+                                text =
+                                    String.repeat n "a" ++ "\\" ++ String.repeat 20 "b" ++ "\""
+                            in
+                            Parser.run (both (Parser.until [ '"', '\\' ]) rest) text /= Parser.run (both (Parser.while (\c -> c /= '"' && c /= '\\')) rest) text
+                        )
+                    |> Expect.equal []
         , reads "as it was" (Parser.sourceOf (both Parser.float Parser.spaces)) [ ( "1.50 \t\u{000D}\n", Ok "1.50 \t\u{000D}\n" ), ( "x", wrong 1 "expected a number" ) ]
         , reads "up to its end" (both Parser.spaces Parser.end) [ ( " ", Ok ( (), () ) ), ( " x", wrong 2 "expected the end" ) ]
         ]
@@ -296,3 +314,10 @@ steps =
 endless : Parser Int
 endless =
     Parser.lazy (\_ -> endless)
+
+
+{-| All that is left.
+-}
+rest : Parser String
+rest =
+    Parser.while (\_ -> True)
