@@ -120,7 +120,7 @@ instance Chain Parser where
     andThen next (Parser one) =
         Parser
             (\source depth at ->
-                if depth > limit then
+                if depth >= limit then
                     tooDeep at
 
                 else
@@ -270,7 +270,7 @@ map : (a -> b) -> Parser a -> Parser b
 map f (Parser parse) =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
@@ -310,7 +310,7 @@ lazy : (() -> Parser a) -> Parser a
 lazy make =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
@@ -388,7 +388,7 @@ char isRight =
                     Text.next isRight at source
             in
             if i == at then
-                Bad Others at (Expected [])
+                Bad Others at (Expected [ Unnamed ])
 
             else
                 Good (Text.charAt at source) i []
@@ -420,7 +420,7 @@ while1 isRight =
                     Text.past isRight at source
             in
             if i == at then
-                Bad Others at (Expected [])
+                Bad Others at (Expected [ Unnamed ])
 
             else
                 Good (Text.between at i source) i []
@@ -444,7 +444,7 @@ sourceOf : Parser a -> Parser String
 sourceOf (Parser parse) =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
@@ -528,50 +528,74 @@ oneOf : List (Parser a) -> Parser a
 oneOf parsers =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
-                firstOf parsers source (depth + 1) at at (Expected [])
+                firstOf parsers source (depth + 1) at None
         )
 
 
-{-| `trouble`, at `far`, is the furthest that those before came.
+{-| Those of a choice that did not fit, the last one first: where, and why.
 -}
-firstOf : List (Parser a) -> Bytes -> Int -> Int -> Int -> Trouble -> Outcome a
-firstOf parsers source depth at far trouble =
+type Failures
+    = None
+    | Failure Int Trouble Failures
+
+
+firstOf : List (Parser a) -> Bytes -> Int -> Int -> Failures -> Outcome a
+firstOf parsers source depth at failures =
     case parsers of
         [] ->
-            Bad Others far trouble
+            case failures of
+                Failure i trouble before ->
+                    furthest Others i trouble before
+
+                None ->
+                    Bad Others at (Expected [ Unnamed ])
 
         (Parser parse) :: rest ->
             case parse source depth at of
                 Good a i hopes ->
-                    Good a i (if i == far then Trouble.both (Trouble.hopes trouble) hopes else hopes)
+                    Good a i (hopesOf failures i hopes)
 
-                Bad Nobody i reason ->
-                    Bad Nobody i reason
+                Bad Nobody i trouble ->
+                    Bad Nobody i trouble
 
-                Bad others i reason ->
-                    let
-                        most =
-                            max far i
+                Bad Others i trouble ->
+                    firstOf rest source depth at (Failure i trouble failures)
 
-                        worst =
-                            if i > far then
-                                reason
+                Bad NoOthers i trouble ->
+                    furthest NoOthers i trouble failures
 
-                            else if i < far then
-                                trouble
 
-                            else
-                                Trouble.either trouble reason
-                    in
-                    if others == Others then
-                        firstOf rest source depth at most worst
+{-| Before `hopes`, what they could have read at this place.
+-}
+hopesOf : Failures -> Int -> List Hope -> List Hope
+hopesOf failures at hopes =
+    case failures of
+        None ->
+            hopes
 
-                    else
-                        Bad NoOthers most worst
+        Failure i trouble before ->
+            hopesOf before at (if i == at then Trouble.both (Trouble.hopes trouble) hopes else hopes)
+
+
+furthest : Next -> Int -> Trouble -> Failures -> Outcome a
+furthest others at trouble failures =
+    case failures of
+        None ->
+            Bad others at trouble
+
+        Failure i other before ->
+            if i > at then
+                furthest others i other before
+
+            else if i < at then
+                furthest others at trouble before
+
+            else
+                furthest others at (Trouble.either other trouble) before
 
 
 {-| If it fails, it has read nothing, so that others may be tried. The error stays where it was.
@@ -586,7 +610,7 @@ try : Parser a -> Parser a
 try (Parser parse) =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
@@ -605,7 +629,7 @@ optional : Parser a -> Parser (Maybe a)
 optional (Parser parse) =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
@@ -640,7 +664,7 @@ many : Parser a -> Parser (List a)
 many (Parser parse) =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
@@ -683,7 +707,7 @@ separated separator (Parser parse) =
     in
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
@@ -731,7 +755,7 @@ loop : state -> (state -> Parser (Step state a)) -> Parser a
 loop state step =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else
@@ -770,7 +794,7 @@ expecting : String -> Parser a -> Parser a
 expecting name (Parser parse) =
     Parser
         (\source depth at ->
-            if depth > limit then
+            if depth >= limit then
                 tooDeep at
 
             else

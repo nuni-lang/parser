@@ -9,6 +9,7 @@ module Parser.Trouble exposing (Hope(..), Trouble(..), also, both, either, hopes
 type Hope
     = Quoted String
     | Named String
+    | Unnamed -- Some character that a function allows.
     deriving (Eq)
 
 
@@ -82,27 +83,56 @@ toString : Bool -> Trouble -> String
 toString isAtEnd trouble =
     case trouble of
         Failed reasons ->
-            listed (unique reasons)
+            String.join " or " (unique reasons)
 
-        Expected [] ->
-            if isAtEnd then
-                "the text ends too soon"
+        Expected all ->
+            case List.filterMap nameOf all |> unique of
+                [] ->
+                    if isAtEnd then
+                        "the text ends too soon"
 
-            else
-                "this does not belong here"
+                    else
+                        "this does not belong here"
 
-        Expected names ->
-            "expected " ++ listed (unique names |> List.map nameOf)
+                names ->
+                    "expected " ++ listed names
 
 
-nameOf : Hope -> String
+nameOf : Hope -> Maybe String
 nameOf hope =
     case hope of
         Quoted text ->
-            "`" ++ text ++ "`"
+            Just ("`" ++ String.concat (List.map visible (String.toList text)) ++ "`")
 
         Named name ->
-            name
+            Just name
+
+        Unnamed ->
+            Nothing
+
+
+{-| So that the message stays on its line, and what is within the quotes is clear.
+-}
+visible : Char -> String
+visible c =
+    case c of
+        '\n' ->
+            "\\n"
+
+        '\t' ->
+            "\\t"
+
+        '\u{000D}' ->
+            "\\r"
+
+        '`' ->
+            "\\`"
+
+        '\\' ->
+            "\\\\"
+
+        _ ->
+            String.fromChar c
 
 
 {-| `a, b or c`

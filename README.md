@@ -12,39 +12,36 @@ module Main exposing (main)
 import Parser exposing (Parser, Step(..))
 
 
-type Expression
-    = Number Int
-    | Add Expression Expression
-
-
-expression : Parser Expression
-expression =
+{-| `1 + (2 + 3)`
+-}
+sum : Parser Int
+sum =
     do
         first <- term
         Parser.loop first
-            (\left ->
+            (\total ->
                 Parser.oneOf
                     [ do
                         token "+"
-                        right <- term
-                        Parser.succeed (Again (Add left right))
-                    , Parser.succeed (Done left)
+                        n <- term
+                        Parser.succeed (Again (total + n))
+                    , Parser.succeed (Done total)
                     ]
             )
 
 
-term : Parser Expression
+term : Parser Int
 term =
     Parser.oneOf
         [ do
             n <- Parser.int
             Parser.spaces
-            Parser.succeed (Number n)
+            Parser.succeed n
         , do
             token "("
-            inner <- expression
+            n <- sum
             token ")"
-            Parser.succeed inner
+            Parser.succeed n
         ]
 
 
@@ -55,21 +52,11 @@ token text =
         Parser.spaces
 
 
-value : Expression -> Int
-value one =
-    case one of
-        Number n ->
-            n
-
-        Add left right ->
-            value left + value right
-
-
 answer : String -> String
 answer text =
-    case Parser.run expression text of
-        Ok found ->
-            String.fromInt (value found)
+    case Parser.run sum text of
+        Ok n ->
+            String.fromInt n
 
         Err error ->
             Parser.errorToString error
@@ -88,7 +75,7 @@ line 1, column 7: expected `+` or `)`
 
 - **Errors say what could have been there**, at the furthest place, without anything to be done for it. `expecting` gives a part a name, `fail` and `failAt` are for reasons of your own.
 - **`oneOf` does not go back by itself**: once a parser has read something, it has to be right. `try` allows it to go back.
-- **No text ends the program**: what is nested too deeply is an error, and so is a repetition that would go on for ever. But `try` around what two parsers begin with can take
+- **No text ends the program** while it is read: what is nested too deeply is an error, and so is a repetition that would go on for ever. But `try` around what two parsers begin with can take
   very long, as it is read again at each level.
 - **Speed**: a JSON file of 9.4 MB in 0.21 s, where the same with Rust's `nom` takes 0.06 s and nuni's own `Json` 0.02 s. For JSON, CSV, TOML, YAML and XML there are readers
   already.
