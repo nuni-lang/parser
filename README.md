@@ -73,7 +73,7 @@ line 1, column 5: expected a whole number or `(`
 line 1, column 7: expected `+` or `)`
 ```
 
-- **Errors say what could have been there**, at the furthest place, without anything to be done for it. `expecting` gives a part a name, `fail` and `failAt` are for reasons of your own.
+- **Errors say what could have been there**, at the furthest place, without anything to be done for it. `expecting` gives a part a name, `fail` and `failAt` are for reasons of your own, and one of `failAt` can be about something before.
 - **`oneOf` does not go back by itself**: once a parser has read something, it has to be right. `try` allows it to go back.
 - **No text ends the program** while it is read: what is nested too deeply is an error, and so is a repetition that would go on for ever. But `try` around what two parsers begin with can take
   very long, as it is read again at each level.

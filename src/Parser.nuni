@@ -258,7 +258,7 @@ fail reason =
             else
                 Parser.failAt start "a minute is at most 59"
 
-In [`oneOf`](#oneOf) a reason that is about something before the choice comes before what the others expected, even if they got further.
+In [`oneOf`](#oneOf) a reason that is about something before the choice comes before what the others expected there, but not before what is wrong with one that had begun.
 
 -}
 failAt : Offset -> String -> Parser a
@@ -624,7 +624,12 @@ firstOf parsers source depth at failures =
                     firstOf rest source depth at (Failure i trouble failures)
 
                 Bad NoOthers i trouble ->
-                    clearest NoOthers at i trouble failures
+                    -- It is this one that was meant, so what others said of before the choice does not count.
+                    if i < at then
+                        Bad NoOthers i trouble
+
+                    else
+                        clearest NoOthers 0 i trouble failures
 
 
 {-| Before `hopes`, what they could have read at this place.
