@@ -118,6 +118,8 @@ choices =
         , reads "says a reason before a name" (Parser.oneOf [ Parser.fail "no value", Parser.symbol "x" ]) [ ( "", wrong 1 "no value" ) ]
         , reads "says a reason after a name" (Parser.oneOf [ Parser.symbol "x", Parser.fail "no value" ]) [ ( "", wrong 1 "no value" ), ( "x", Ok () ) ]
         , reads "keeps a place that is before it" (Parser.andThen (\start -> Parser.andThen (\_ -> Parser.oneOf [ Parser.failAt start "bad a" ]) (Parser.symbol "a")) Parser.offset) [ ( "a", wrong 1 "bad a" ) ]
+        , reads "says first what is wrong with all before it" (Parser.andThen (\start -> Parser.andThen (\_ -> Parser.oneOf [ Parser.symbol "x", Parser.failAt start "bad a", Parser.try ab ]) (Parser.symbol "a")) Parser.offset) [ ( "a", wrong 1 "bad a" ), ( "aac", wrong 1 "bad a" ), ( "ax", Ok () ) ]
+        , reads "or if that comes after a step" (Parser.andThen (\start -> Parser.andThen (\_ -> Parser.oneOf [ Parser.try ab, Parser.andThen (\_ -> Parser.failAt start "bad a") (Parser.symbol "a"), ab ]) (Parser.symbol "a")) Parser.offset) [ ( "aac", wrong 1 "bad a" ), ( "a", wrong 2 "expected `a`" ) ]
         , reads "keeps what is where it ends, not only the furthest" (Parser.oneOf [ Parser.symbol "x", Parser.try ab, Parser.fail "bad", Parser.symbol "y", Parser.succeed () ]) [ ( "a?", wrong 1 "expected `x`, `y` or the end" ) ]
         , reads "says three reasons" (Parser.oneOf [ Parser.fail "red", Parser.fail "green", Parser.fail "blue" ]) [ ( "", wrong 1 "red or green or blue" ) ]
         , reads "says all reasons" (Parser.oneOf [ Parser.fail "no value", Parser.fail "no name", Parser.fail "no value" ]) [ ( "", wrong 1 "no value or no name" ) ]

@@ -258,6 +258,8 @@ fail reason =
             else
                 Parser.failAt start "a minute is at most 59"
 
+In [`oneOf`](#oneOf) a reason that is about something before the choice comes before what the others expected, even if they got further.
+
 -}
 failAt : Offset -> String -> Parser a
 failAt (Offset place) reason =
@@ -605,7 +607,7 @@ firstOf parsers source depth at failures =
         [] ->
             case failures of
                 Failure i trouble before ->
-                    furthest Others i trouble before
+                    clearest Others at i trouble before
 
                 None ->
                     Bad Others at (Unnamed Unknown)
@@ -622,7 +624,7 @@ firstOf parsers source depth at failures =
                     firstOf rest source depth at (Failure i trouble failures)
 
                 Bad NoOthers i trouble ->
-                    furthest NoOthers i trouble failures
+                    clearest NoOthers at i trouble failures
 
 
 {-| Before `hopes`, what they could have read at this place.
@@ -637,21 +639,23 @@ hopesOf failures at hopes =
             hopesOf before at (if i == at then Trouble.either (Trouble.hopes trouble) hopes else hopes)
 
 
-furthest : Next -> Int -> Trouble -> Failures -> Outcome a
-furthest others at trouble failures =
+{-| The failure that got furthest says most. But one from before the choice began (`start`) is of `failAt`, and is about all of it.
+-}
+clearest : Next -> Int -> Int -> Trouble -> Failures -> Outcome a
+clearest others start at trouble failures =
     case failures of
         None ->
             Bad others at trouble
 
         Failure i other before ->
-            if i > at then
-                furthest others i other before
+            if i == at then
+                clearest others start at (Trouble.either other trouble) before
 
-            else if i < at then
-                furthest others at trouble before
+            else if (i > at) == ((i < start) == (at < start)) then
+                clearest others start i other before
 
             else
-                furthest others at (Trouble.either other trouble) before
+                clearest others start at trouble before
 
 
 {-| If it fails, it has read nothing, so that others may be tried. The error stays where it was.
